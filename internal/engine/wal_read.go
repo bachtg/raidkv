@@ -37,6 +37,7 @@ func (e *walEngine) ReadFrom(from int64, limit int) ([]Record, error) {
 	defer file.Close()
 
 	walGen := int64(0)
+	offset := int64(0)
 	var records []Record
 
 	for {
@@ -45,7 +46,12 @@ func (e *walEngine) ReadFrom(from int64, limit int) ([]Record, error) {
 		var (
 			snapshotSeq = e.snapshotSeq
 			syncedSeq   = e.syncedSeq
+			seekAt      = int64(0)
 		)
+
+		if walGen == e.readLogHint.walGen && from == e.readLogHint.seq {
+			seekAt = e.readLogHint.offset
+		}
 
 		e.mu.RUnlock()
 
@@ -57,12 +63,12 @@ func (e *walEngine) ReadFrom(from int64, limit int) ([]Record, error) {
 			return nil, nil
 		}
 
-		_, err := file.Seek(0, io.SeekStart)
+		_, err := file.Seek(seekAt, io.SeekStart)
 		if err != nil {
 			return nil, err
 		}
 
-		records, err = readOnce(file, from, syncedSeq, limit)
+		records, offset, err = readOnce(file, from, syncedSeq, limit, seekAt)
 
 		e.mu.RLock()
 		changed := walGen != e.walGeneration
@@ -72,17 +78,30 @@ func (e *walEngine) ReadFrom(from int64, limit int) ([]Record, error) {
 			continue
 		}
 
-		if err == nil && len(records) > 0 && records[0].Seq != from {
-			return nil, fmt.Errorf("%w: read from seq %d, got seq %d first", ErrCorruptWAL, from, records[0].Seq)
+		if err == nil && len(records) > 0 {
+			if records[0].Seq != from {
+				return nil, fmt.Errorf("%w: read from seq %d, got seq %d first", ErrCorruptWAL, from, records[0].Seq)
+			}
+
+			e.mu.Lock()
+			if e.walGeneration == walGen {
+				e.readLogHint = readLogHint{
+					walGen: walGen,
+					seq:    records[len(records)-1].Seq + 1,
+					offset: offset,
+				}
+			}
+			e.mu.Unlock()
+
 		}
 
 		return records, err
 	}
 }
 
-func readOnce(reader io.Reader, from, syncedSeq int64, limit int) ([]Record, error) {
+func readOnce(reader io.Reader, from, syncedSeq int64, limit int, seekAt int64) ([]Record, int64, error) {
 	records := make([]Record, 0)
-	offset := int64(0)
+	offset := seekAt
 	prevSeq := int64(0)
 
 	for {
@@ -98,18 +117,18 @@ func readOnce(reader io.Reader, from, syncedSeq int64, limit int) ([]Record, err
 		// read first 4 bytes to extract record checksum
 		if _, err := io.ReadFull(reader, checksum); err != nil {
 			if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
-				return records, nil
+				return records, offset, nil
 			}
-			return nil, err
+			return nil, 0, err
 		}
 		recordLength += 4
 
 		// read next 8 bytes to extract record sequence number
 		if _, err := io.ReadFull(reader, seqNumber); err != nil {
 			if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
-				return records, nil
+				return records, offset, nil
 			}
-			return nil, err
+			return nil, 0, err
 		}
 		recordLength += 8
 		fullRecord = append(fullRecord, seqNumber...)
@@ -117,9 +136,9 @@ func readOnce(reader io.Reader, from, syncedSeq int64, limit int) ([]Record, err
 		// read next byte to extract operation
 		if _, err := io.ReadFull(reader, op); err != nil {
 			if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
-				return records, nil
+				return records, offset, nil
 			}
-			return nil, err
+			return nil, 0, err
 		}
 		fullRecord = append(fullRecord, op...)
 
@@ -128,9 +147,9 @@ func readOnce(reader io.Reader, from, syncedSeq int64, limit int) ([]Record, err
 		// read next 4 bytes to extract key length
 		if _, err := io.ReadFull(reader, leng); err != nil {
 			if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
-				return records, nil
+				return records, offset, nil
 			}
-			return nil, err
+			return nil, 0, err
 		}
 
 		recordLength += 4
@@ -138,7 +157,7 @@ func readOnce(reader io.Reader, from, syncedSeq int64, limit int) ([]Record, err
 		keyLen := binary.BigEndian.Uint32(leng)
 
 		if keyLen > MaxKeyLength {
-			return nil, fmt.Errorf("%w at offset %d: key length %d exceeds limit %d", ErrCorruptWAL, offset, keyLen, MaxKeyLength)
+			return nil, 0, fmt.Errorf("%w at offset %d: key length %d exceeds limit %d", ErrCorruptWAL, offset, keyLen, MaxKeyLength)
 		}
 		fullRecord = append(fullRecord, leng...)
 		key := make([]byte, keyLen)
@@ -146,9 +165,9 @@ func readOnce(reader io.Reader, from, syncedSeq int64, limit int) ([]Record, err
 		// read next keyLen bytes to extract key
 		if _, err := io.ReadFull(reader, key); err != nil {
 			if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
-				return records, nil
+				return records, offset, nil
 			}
-			return nil, err
+			return nil, 0, err
 		}
 		fullRecord = append(fullRecord, key...)
 
@@ -157,9 +176,9 @@ func readOnce(reader io.Reader, from, syncedSeq int64, limit int) ([]Record, err
 		// read next 4 bytes to extract value length
 		if _, err := io.ReadFull(reader, leng); err != nil {
 			if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
-				return records, nil
+				return records, offset, nil
 			}
-			return nil, err
+			return nil, 0, err
 		}
 
 		recordLength += 4
@@ -167,7 +186,7 @@ func readOnce(reader io.Reader, from, syncedSeq int64, limit int) ([]Record, err
 		valueLen := binary.BigEndian.Uint32(leng)
 
 		if valueLen > MaxValueLength {
-			return nil, fmt.Errorf("%w at offset %d: value length %d exceeds limit %d", ErrCorruptWAL, offset, valueLen, MaxValueLength)
+			return nil, 0, fmt.Errorf("%w at offset %d: value length %d exceeds limit %d", ErrCorruptWAL, offset, valueLen, MaxValueLength)
 		}
 
 		fullRecord = append(fullRecord, leng...)
@@ -177,9 +196,9 @@ func readOnce(reader io.Reader, from, syncedSeq int64, limit int) ([]Record, err
 		// read next valueLen bytes to extract value
 		if _, err := io.ReadFull(reader, value); err != nil {
 			if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
-				return records, nil
+				return records, offset, nil
 			}
-			return nil, err
+			return nil, 0, err
 		}
 
 		fullRecord = append(fullRecord, value...)
@@ -190,7 +209,7 @@ func readOnce(reader io.Reader, from, syncedSeq int64, limit int) ([]Record, err
 		readChecksum := crc32.Checksum(fullRecord, crcTable)
 
 		if storedChecksum != readChecksum {
-			return nil, fmt.Errorf("%w at offset %d: checksum mismatch (stored %#08x, computed %#08x)", ErrCorruptWAL, offset, storedChecksum, readChecksum)
+			return nil, 0, fmt.Errorf("%w at offset %d: checksum mismatch (stored %#08x, computed %#08x)", ErrCorruptWAL, offset, storedChecksum, readChecksum)
 		}
 
 		seq := int64(binary.BigEndian.Uint64(seqNumber))
@@ -198,7 +217,7 @@ func readOnce(reader io.Reader, from, syncedSeq int64, limit int) ([]Record, err
 		if prevSeq == 0 {
 			prevSeq = seq
 		} else if prevSeq+1 != seq {
-			return nil, fmt.Errorf("%w at offset %d: seq %d after %d", ErrCorruptWAL, offset, seq, prevSeq)
+			return nil, 0, fmt.Errorf("%w at offset %d: seq %d after %d", ErrCorruptWAL, offset, seq, prevSeq)
 		} else {
 			prevSeq = seq
 		}
@@ -216,12 +235,12 @@ func readOnce(reader io.Reader, from, syncedSeq int64, limit int) ([]Record, err
 			})
 		}
 
+		offset += int64(recordLength)
+
 		if len(records) >= limit {
 			break
 		}
-
-		offset += int64(recordLength)
 	}
 
-	return records, nil
+	return records, offset, nil
 }

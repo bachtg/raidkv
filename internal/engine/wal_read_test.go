@@ -235,3 +235,110 @@ func TestReadFromClosesFile(t *testing.T) {
 		t.Fatalf("open fds %d -> %d after 2000 reads", before, after)
 	}
 }
+
+// hintAt says whether the next ReadFrom(from) will seek instead of scanning.
+func hintAt(e *walEngine, from int64) bool {
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	return e.readLogHint.walGen == e.walGeneration && e.readLogHint.seq == from
+}
+
+// Reading on from where the last read stopped takes the shortcut, and returns
+// the same records a scan from the start would.
+func TestReadFromHintSequential(t *testing.T) {
+	e := openEngine(t, t.TempDir())
+	defer e.Close()
+	for i := 1; i <= 35; i++ {
+		mustPut(t, e, fmt.Sprintf("k%d", i), fmt.Sprintf("v%d", i))
+	}
+
+	for from := int64(1); from <= 35; from += 10 {
+		if from > 1 && !hintAt(e, from) {
+			t.Fatalf("before ReadFrom(%d): no hint for it", from)
+		}
+		got := mustReadFrom(t, e, from, 10)
+		want := from + 9
+		if want > 35 {
+			want = 35
+		}
+		if len(got) == 0 || got[0].Seq != from || got[len(got)-1].Seq != want {
+			t.Fatalf("ReadFrom(%d, 10) = %v, want %d..%d", from, seqsOf(got), from, want)
+		}
+		for _, r := range got {
+			if string(r.Key) != fmt.Sprintf("k%d", r.Seq) || string(r.Value) != fmt.Sprintf("v%d", r.Seq) {
+				t.Fatalf("seq %d = %q:%q, want k%d:v%d", r.Seq, r.Key, r.Value, r.Seq, r.Seq)
+			}
+		}
+	}
+	if !hintAt(e, 36) {
+		t.Fatal("after reading to 35: no hint for 36")
+	}
+
+	// Caught up: nothing new, and the hint stays where it was.
+	if got := mustReadFrom(t, e, 36, 10); len(got) != 0 {
+		t.Fatalf("ReadFrom(36) = %v, want nothing yet", seqsOf(got))
+	}
+	if !hintAt(e, 36) {
+		t.Fatal("an empty read moved the hint")
+	}
+
+	// New writes land after the hint's offset, so the shortcut still finds them.
+	mustPut(t, e, "k36", "v36")
+	mustPut(t, e, "k37", "v37")
+	if got := seqsOf(mustReadFrom(t, e, 36, 10)); fmt.Sprint(got) != "[36 37]" {
+		t.Fatalf("ReadFrom(36) after two more writes = %v, want [36 37]", got)
+	}
+}
+
+// Asking for anything other than the hint's seq scans from the start and is
+// still right.
+func TestReadFromHintMiss(t *testing.T) {
+	e := openEngine(t, t.TempDir())
+	defer e.Close()
+	for i := 1; i <= 30; i++ {
+		mustPut(t, e, fmt.Sprintf("k%d", i), "v")
+	}
+	mustReadFrom(t, e, 1, 20) // hint at 21
+
+	for _, tt := range []struct {
+		from int64
+		want string
+	}{
+		{5, "[5 6 7]"},     // behind the hint
+		{25, "[25 26 27]"}, // ahead of it
+		{21, "[21 22 23]"}, // on it
+	} {
+		if got := seqsOf(mustReadFrom(t, e, tt.from, 3)); fmt.Sprint(got) != tt.want {
+			t.Fatalf("ReadFrom(%d, 3) = %v, want %s", tt.from, got, tt.want)
+		}
+	}
+}
+
+// After a snapshot the wal starts again at byte 0, so a hint from before it
+// must not be used, even though its seq is exactly the next one to read.
+func TestReadFromHintAfterSnapshot(t *testing.T) {
+	e := openEngine(t, t.TempDir())
+	defer e.Close()
+	for i := 1; i <= 20; i++ {
+		mustPut(t, e, fmt.Sprintf("k%d", i), "v")
+	}
+	mustReadFrom(t, e, 1, 100) // caught up: hint at 21, offset at the end of the old wal
+
+	mustSnapshot(t, e) // covers 1..20, wal.log is now empty
+	if hintAt(e, 21) {
+		t.Fatal("hint from before the snapshot still looks usable")
+	}
+	for i := 21; i <= 23; i++ {
+		mustPut(t, e, fmt.Sprintf("k%d", i), "v")
+	}
+
+	if got := seqsOf(mustReadFrom(t, e, 21, 100)); fmt.Sprint(got) != "[21 22 23]" {
+		t.Fatalf("ReadFrom(21) after snapshot = %v, want [21 22 23]", got)
+	}
+	if !hintAt(e, 24) {
+		t.Fatal("no fresh hint after reading the new wal")
+	}
+	if _, err := e.ReadFrom(20, 10); !errors.Is(err, ErrTooOld) {
+		t.Fatalf("ReadFrom(20) = %v, want ErrTooOld", err)
+	}
+}

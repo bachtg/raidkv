@@ -61,6 +61,16 @@ type walEngine struct {
 	// Bumped each time a snapshot truncates the wal, so ReadFrom can tell
 	// that the file changed under it.
 	walGeneration int64
+
+	// Where the last ReadFrom stopped. Guarded by mu.
+	readLogHint readLogHint
+}
+
+// readLogHint lets ReadFrom seek instead of scanning wal.log from the start.
+type readLogHint struct {
+	walGen int64 // a snapshot restarts the wal at byte 0, so older offsets are wrong
+	seq    int64 // the next seq to read
+	offset int64 // where seq starts in wal.log
 }
 
 type pendingRecord struct {
