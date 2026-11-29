@@ -50,7 +50,7 @@ type WALReader interface {
 type Replica interface {
 	Engine
 	LastSeq() int64
-	Apply(rec Record) error
+	Apply(recs []Record) error
 }
 
 var (

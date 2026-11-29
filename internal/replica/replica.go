@@ -47,15 +47,21 @@ func Run(ctx context.Context, primary api.ReplicationServiceClient, eng engine.R
 			failing = false
 		}
 
+		records := make([]engine.Record, 0, len(readWALResponse.GetRecords()))
+
 		for _, record := range readWALResponse.GetRecords() {
-			err := eng.Apply(engine.Record{
+			records = append(records, engine.Record{
 				Seq:    record.GetSeq(),
 				Delete: record.GetDelete(),
 				Key:    record.GetKey(),
 				Value:  record.GetValue(),
 			})
-			if err != nil {
-				return err
+		}
+
+		if err == nil && len(records) > 0 {
+			applyErr := eng.Apply(records)
+			if applyErr != nil {
+				return applyErr
 			}
 		}
 

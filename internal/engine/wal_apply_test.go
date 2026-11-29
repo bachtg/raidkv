@@ -11,12 +11,11 @@ func putRec(seq int64, k, v string) Record {
 	return Record{Seq: seq, Key: []byte(k), Value: []byte(v)}
 }
 
+// mustApply applies recs as one batch.
 func mustApply(t *testing.T, e *walEngine, recs ...Record) {
 	t.Helper()
-	for _, r := range recs {
-		if err := e.Apply(r); err != nil {
-			t.Fatalf("Apply(seq %d): %v", r.Seq, err)
-		}
+	if err := e.Apply(recs); err != nil {
+		t.Fatalf("Apply(%v): %v", seqsOf(recs), err)
 	}
 }
 
@@ -35,7 +34,7 @@ func TestApply(t *testing.T) {
 		mustApply(t, e, putRec(2, "b", "stale"), putRec(3, "a", "stale"),
 			Record{Seq: 4, Delete: true, Key: []byte("b")}, putRec(5, "c", "5"))
 
-		if err := e.Apply(putRec(7, "x", "x")); !errors.Is(err, ErrSeqGap) {
+		if err := e.Apply([]Record{putRec(7, "x", "x")}); !errors.Is(err, ErrSeqGap) {
 			t.Fatalf("Apply(seq 7) after 5 = %v, want ErrSeqGap", err)
 		}
 		if got := e.LastSeq(); got != 5 {
@@ -90,4 +89,51 @@ func TestApplyAcrossSnapshot(t *testing.T) {
 	if _, err := e.ReadFrom(10, 10); !errors.Is(err, ErrTooOld) {
 		t.Fatalf("ReadFrom(10) err = %v, want ErrTooOld", err)
 	}
+}
+
+// A batch is checked as a whole before anything is written: a gap or a
+// repeated seq anywhere rejects it, and the wal and the map stay as they were.
+func TestApplyBatch(t *testing.T) {
+	dir := t.TempDir()
+	e := openEngine(t, dir)
+	defer e.Close()
+	walPath := filepath.Join(dir, walFileName)
+
+	mustApply(t, e, putRec(1, "a", "1"), putRec(2, "b", "2"))
+	wantStore(t, e, map[string]string{"a": "1", "b": "2"}) // visible as soon as Apply returns
+
+	// Leading records already applied are skipped, the rest go in.
+	mustApply(t, e, putRec(1, "a", "stale"), putRec(2, "b", "stale"), putRec(3, "c", "3"))
+	wantStore(t, e, map[string]string{"a": "1", "b": "2", "c": "3"})
+
+	// Nothing new: no write at all.
+	before := len(fileSeqs(t, walPath))
+	mustApply(t, e)
+	mustApply(t, e, putRec(2, "b", "stale"), putRec(3, "c", "stale"))
+	if after := len(fileSeqs(t, walPath)); after != before {
+		t.Fatalf("wal went from %d to %d records on a batch with nothing new", before, after)
+	}
+
+	for _, bad := range [][]Record{
+		{putRec(4, "d", "4"), putRec(6, "f", "6")}, // gap in the middle
+		{putRec(4, "d", "4"), putRec(4, "d", "4")}, // same seq twice
+		{putRec(5, "e", "5")},                      // gap at the start
+	} {
+		if err := e.Apply(bad); !errors.Is(err, ErrSeqGap) {
+			t.Fatalf("Apply(%v) = %v, want ErrSeqGap", seqsOf(bad), err)
+		}
+		if got := e.LastSeq(); got != 3 {
+			t.Fatalf("after Apply(%v): LastSeq = %d, want 3", seqsOf(bad), got)
+		}
+		if got := len(fileSeqs(t, walPath)); got != before {
+			t.Fatalf("after Apply(%v): wal has %d records, want %d", seqsOf(bad), got, before)
+		}
+		wantStore(t, e, map[string]string{"a": "1", "b": "2", "c": "3"})
+	}
+
+	// The value in the map is a copy, not the caller's slice.
+	v := []byte("4")
+	mustApply(t, e, Record{Seq: 4, Key: []byte("d"), Value: v})
+	v[0] = 'x'
+	wantStore(t, e, map[string]string{"a": "1", "b": "2", "c": "3", "d": "4"})
 }

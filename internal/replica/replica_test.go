@@ -312,3 +312,33 @@ func TestRunStopsOnOutOfRange(t *testing.T) {
 		t.Fatalf("backup LastSeq = %d, want 0 (nothing applied)", got)
 	}
 }
+
+// gapPrimary serves a batch with a hole in it, then nothing.
+type gapPrimary struct{}
+
+func (gapPrimary) ReadWAL(context.Context, *api.ReadWALRequest, ...grpc.CallOption) (*api.ReadWALResponse, error) {
+	return &api.ReadWALResponse{Records: []*api.WALRecord{
+		{Seq: 1, Key: []byte("a"), Value: []byte("1")},
+		{Seq: 3, Key: []byte("c"), Value: []byte("3")},
+	}}, nil
+}
+
+// An Apply error stops Run with that error, so the backup does not go
+// silently out of sync.
+func TestRunStopsOnApplyError(t *testing.T) {
+	b := openWAL(t, t.TempDir(), engine.Options{SnapshotThreshold: noSnapshot})
+	defer b.Close()
+
+	run := pull(gapPrimary{}, b, 100)
+	select {
+	case <-run.done:
+		if !errors.Is(run.err, engine.ErrSeqGap) {
+			t.Fatalf("Run = %v, want ErrSeqGap", run.err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("Run still running after 5s, want it to stop on the gap")
+	}
+	if got := b.LastSeq(); got != 0 {
+		t.Fatalf("backup LastSeq = %d, want 0 (the batch is rejected whole)", got)
+	}
+}
