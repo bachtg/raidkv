@@ -1,0 +1,40 @@
+# A primary and a backup on their own network, so the chaos scripts can kill,
+# pause, partition and slow each node on its own.
+#
+#   docker compose -f deploy/docker-compose.yml up -d --build
+#   REPLICATION=sync docker compose -f deploy/docker-compose.yml up -d --build
+#
+# From the host: primary on 127.0.0.1:7000, backup on 127.0.0.1:7001.
+
+name: raidkv
+
+services:
+  primary:
+    build: { context: .., dockerfile: deploy/Dockerfile }
+    image: raidkv-server:dev
+    command: ["-addr", "0.0.0.0:7000", "-replication", "${REPLICATION:-async}"]
+    ports: ["127.0.0.1:7000:7000"]
+    volumes: [primary-data:/data]
+    cap_add: [NET_ADMIN] # iptables and tc inside the container
+    networks:
+      raidkv: { ipv4_address: 172.28.0.10 }
+
+  backup:
+    build: { context: .., dockerfile: deploy/Dockerfile }
+    image: raidkv-server:dev
+    command: ["-addr", "0.0.0.0:7000", "-primary", "172.28.0.10:7000"]
+    ports: ["127.0.0.1:7001:7000"]
+    volumes: [backup-data:/data]
+    cap_add: [NET_ADMIN]
+    depends_on: [primary]
+    networks:
+      raidkv: { ipv4_address: 172.28.0.11 }
+
+volumes:
+  primary-data:
+  backup-data:
+
+networks:
+  raidkv:
+    ipam:
+      config: [{ subnet: 172.28.0.0/24 }]
