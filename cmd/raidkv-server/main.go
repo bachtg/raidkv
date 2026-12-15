@@ -35,7 +35,18 @@ func main() {
 	primary := flag.String("primary", "", "address of the primary; set it to run as a backup (needs -engine wal)")
 	pullLimit := flag.Int("pull-limit", 1000, "records a backup asks for per call")
 	pullInterval := flag.Duration("pull-interval", 10*time.Millisecond, "how long a backup sleeps when there is nothing new")
+	replicationFlag := flag.String("replication", "async", "when a primary acks a write: async (once durable here) or sync (once the backup has it too; writes wait while the backup is down)")
 	flag.Parse()
+
+	replication, err := server.ParseReplicationMode(*replicationFlag)
+	if err != nil {
+		slog.Error("bad -replication flag", "err", err)
+		os.Exit(2)
+	}
+	if replication == server.ReplicationSync && (*engineKind != "wal" || *primary != "") {
+		slog.Error("-replication sync is for a primary with -engine wal")
+		os.Exit(2)
+	}
 
 	mode, err := engine.ParseSyncMode(*syncMode)
 	if err != nil {
@@ -49,13 +60,13 @@ func main() {
 		os.Exit(2)
 	}
 	pull := replica.Config{Limit: *pullLimit, PollInterval: *pullInterval}
-	if err := run(*addr, *engineKind, *dataDir, opts, *primary, pull); err != nil {
+	if err := run(*addr, *engineKind, *dataDir, opts, *primary, pull, replication); err != nil {
 		slog.Error("server stopped", "err", err)
 		os.Exit(1)
 	}
 }
 
-func run(addr, engineKind, dataDir string, opts engine.Options, primary string, pull replica.Config) error {
+func run(addr, engineKind, dataDir string, opts engine.Options, primary string, pull replica.Config, replication server.ReplicationMode) error {
 	eng, release, err := openEngine(engineKind, dataDir, opts)
 	if err != nil {
 		return err
@@ -71,7 +82,7 @@ func run(addr, engineKind, dataDir string, opts engine.Options, primary string, 
 		return fmt.Errorf("listen: %w", err)
 	}
 
-	var srvOpts []server.Option
+	srvOpts := []server.Option{server.WithReplication(replication)}
 	if primary != "" {
 		srvOpts = append(srvOpts, server.WithPrimary(primary))
 	}

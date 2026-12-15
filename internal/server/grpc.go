@@ -21,8 +21,9 @@ func NewGRPCServer(e engine.Engine, opts ...Option) (*grpc.Server, error) {
 		grpc.UnaryInterceptor(pvinterceptor.UnaryServerInterceptor(validator)),
 	)
 
-	api.RegisterKVServiceServer(g, New(e, opts...))
-	api.RegisterReplicationServiceServer(g, &replicationServer{engine: e})
+	kv := New(e, opts...)
+	api.RegisterKVServiceServer(g, kv)
+	api.RegisterReplicationServiceServer(g, &replicationServer{engine: e, acks: kv.acks})
 
 	return g, nil
 }

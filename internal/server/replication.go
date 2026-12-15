@@ -13,6 +13,7 @@ import (
 type replicationServer struct {
 	api.UnimplementedReplicationServiceServer
 	engine engine.Engine
+	acks   *ackTracker
 }
 
 func (s *replicationServer) ReadWAL(ctx context.Context, req *api.ReadWALRequest) (*api.ReadWALResponse, error) {
@@ -20,6 +21,9 @@ func (s *replicationServer) ReadWAL(ctx context.Context, req *api.ReadWALRequest
 	if !ok {
 		return nil, status.Error(codes.Unimplemented, "engine has no wal to read")
 	}
+
+	// The backup has everything before from, fsynced.
+	s.acks.observe(req.GetFrom() - 1)
 
 	recs, err := r.ReadFrom(req.GetFrom(), int(req.GetLimit()))
 	if err != nil {

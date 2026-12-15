@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net"
 	"testing"
+	"time"
 
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
@@ -144,4 +145,54 @@ func TestReadWALTooOld(t *testing.T) {
 		}
 	}
 	t.Fatal("never got OutOfRange after 1000 writes with snapshots")
+}
+
+// In sync mode Put returns only after the backup has pulled past its record;
+// with no backup it gives up at its ctx deadline.
+func TestSyncPutWaitsForBackup(t *testing.T) {
+	conn := dial(t, openWAL(t), server.WithReplication(server.ReplicationSync))
+	kv := api.NewKVServiceClient(conn)
+	rs := api.NewReplicationServiceClient(conn)
+
+	done := make(chan error, 1)
+	go func() {
+		_, err := kv.Put(ctx(t), &api.PutRequest{Key: []byte("k"), Value: []byte("v")})
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		t.Fatalf("Put returned %v before any backup pulled, want it blocked", err)
+	case <-time.After(100 * time.Millisecond):
+	}
+
+	// ReadWAL(from=1) hands out the record but only acks seq 0.
+	resp, err := rs.ReadWAL(ctx(t), &api.ReadWALRequest{From: 1, Limit: 10})
+	if err != nil || len(resp.GetRecords()) != 1 {
+		t.Fatalf("ReadWAL(1) = %v, %v; want the Put's record", resp.GetRecords(), err)
+	}
+	select {
+	case err := <-done:
+		t.Fatalf("Put returned %v after ReadWAL(1), want it still blocked", err)
+	case <-time.After(50 * time.Millisecond):
+	}
+
+	// Asking for the next seq says the backup has the record.
+	if _, err := rs.ReadWAL(ctx(t), &api.ReadWALRequest{From: 2, Limit: 10}); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("Put = %v, want nil once the backup acked", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("Put still blocked after the backup acked")
+	}
+
+	short, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	_, err = kv.Put(short, &api.PutRequest{Key: []byte("k2"), Value: []byte("v")})
+	if status.Code(err) != codes.DeadlineExceeded {
+		t.Fatalf("Put with no backup = %v, want DeadlineExceeded", err)
+	}
 }
