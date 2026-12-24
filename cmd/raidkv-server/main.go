@@ -18,6 +18,7 @@ import (
 	"google.golang.org/grpc/credentials/insecure"
 
 	api "github.com/bachtg/raidkv/api/raidkv/v1"
+	"github.com/bachtg/raidkv/internal/cluster"
 	"github.com/bachtg/raidkv/internal/engine"
 	"github.com/bachtg/raidkv/internal/replica"
 	"github.com/bachtg/raidkv/internal/server"
@@ -36,7 +37,21 @@ func main() {
 	pullLimit := flag.Int("pull-limit", 1000, "records a backup asks for per call")
 	pullInterval := flag.Duration("pull-interval", 10*time.Millisecond, "how long a backup sleeps when there is nothing new")
 	replicationFlag := flag.String("replication", "async", "when a primary acks a write: async (once durable here) or sync (once the backup has it too; writes wait while the backup is down)")
+	id := flag.String("id", "", "node id; set it to run as a raft node")
+	raftAddr := flag.String("raft-addr", "127.0.0.1:8000", "address raft listens on (needs -id)")
 	flag.Parse()
+
+	if *id != "" {
+		if err := checkClusterFlags(); err != nil {
+			slog.Error("bad flags", "err", err)
+			os.Exit(2)
+		}
+		if err := runCluster(*addr, cluster.Config{ID: *id, RaftAddr: *raftAddr, Dir: *dataDir}); err != nil {
+			slog.Error("server stopped", "err", err)
+			os.Exit(1)
+		}
+		return
+	}
 
 	replication, err := server.ParseReplicationMode(*replicationFlag)
 	if err != nil {

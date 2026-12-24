@@ -1,0 +1,21 @@
+syntax = "proto3";
+
+package raidkv.v1;
+
+option go_package = "github.com/bachtg/raidkv/api/raidkv/v1;raidkvv1";
+
+// Command is one write as stored in the raft log. Clients never see it: the
+// leader builds it from a Put or Delete, and every node decodes it to update
+// its map. Reads change nothing, so they have no command.
+message Command {
+  Op op = 1;
+  bytes key = 2;
+  bytes value = 3; // empty for a delete
+}
+
+// Values are stored on disk: never renumber them.
+enum Op {
+  OP_UNSPECIFIED = 0;
+  OP_PUT = 1;
+  OP_DELETE = 2;
+}
